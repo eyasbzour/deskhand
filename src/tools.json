@@ -1,0 +1,167 @@
+[
+ {
+  "name": "request_access",
+  "description": "Ask the user to let you use Windows desktop apps for this session. With one app it also opens it and lists what is on screen, like look. Terminals and Claude are view only. Password managers, Windows Security and browser settings are never available.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "apps": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "minItems": 1,
+     "description": "Exact names as in the Start menu, such as Paint. Clipboard counts as an app: look reads it, act with a type step replaces it"
+    },
+    "reason": {
+     "type": "string",
+     "description": "One sentence for the user: what you will do in them"
+    }
+   },
+   "required": [
+    "apps",
+    "reason"
+   ]
+  },
+  "_meta": {
+   "anthropic/requiresUserInteraction": true
+  }
+ },
+ {
+  "name": "look",
+  "description": "See an approved app without disturbing the user, even when it is behind other windows. Lists what is on screen as `kind: number name (state)`. Numbers stay valid as long as the window is open, so look once and then use act, which reports changes. The list does not describe drawings, charts or layout: set picture for those. Without app: which apps are open and approved, and whether the user is busy.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "app": {
+     "type": "string"
+    },
+    "find": {
+     "type": "string",
+     "description": "Only elements containing this text, with their full contents"
+    },
+    "picture": {
+     "type": "boolean",
+     "description": "true always adds one, about 1500 tokens. false never. Default: comes by itself when the list says too little"
+    },
+    "region": {
+     "type": "array",
+     "items": {
+      "type": "number"
+     },
+     "minItems": 4,
+     "maxItems": 4,
+     "description": "[left, top, right, bottom] in the window picture: only that part, enlarged"
+    },
+    "window": {
+     "type": [
+      "integer",
+      "string"
+     ],
+     "description": "Id or part of the title. Default: the one used last"
+    }
+   },
+   "required": []
+  },
+  "annotations": {
+   "readOnlyHint": true
+  }
+ },
+ {
+  "name": "act",
+  "description": "Use an approved app: runs the steps in order, stops at the first that fails, and returns only what changed on screen. Opens the app if needed and waits 3 s for named targets to appear, so put a whole task in one call. With no steps it opens the app and lists what is there. Works in the background. Steps that need the real mouse or keyboard (drag, right_click, hover, clicks on a canvas, some keys) wait for the user to pause, borrow them and give them back. A target is an element number, a name as shown on screen (list items further down are scrolled to), or [x, y] in the window picture.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "app": {
+     "type": "string"
+    },
+    "steps": {
+     "type": "array",
+     "description": "One action each, such as [{\"click\": \"File\"}, {\"click\": \"Save as\"}, {\"type\": \"a.txt\", \"in\": \"File name\", \"replace\": true}, {\"key\": \"enter\"}]",
+     "items": {
+      "type": "object",
+      "properties": {
+       "open": {
+        "type": "string",
+        "description": "Browsers only, first step: web address, for a new window behind the user's. Later steps and calls use that window. close it when done"
+       },
+       "click": {
+        "description": "target. Selects list items"
+       },
+       "double_click": {
+        "description": "target. Opens list items"
+       },
+       "right_click": {
+        "description": "target"
+       },
+       "hover": {
+        "description": "target. Shows its tooltip"
+       },
+       "hold": {
+        "type": "string",
+        "description": "Keys to hold during a click, such as ctrl"
+       },
+       "type": {
+        "type": "string",
+        "description": "Text for the end of a box, or a number for a slider"
+       },
+       "in": {
+        "description": "target for type, key or scroll. Default: the only box, or the one used last"
+       },
+       "replace": {
+        "type": "boolean",
+        "description": "Type over what the box contains instead"
+       },
+       "key": {
+        "type": "string",
+        "description": "ctrl+s, or several in a row: tab tab enter"
+       },
+       "scroll": {
+        "type": "number",
+        "description": "Pages down, or up if negative"
+       },
+       "drag": {
+        "type": "array",
+        "description": "[[x, y], ...] with the button held. Many points draw a curve"
+       },
+       "wait": {
+        "type": [
+         "number",
+         "string"
+        ],
+        "description": "Seconds, or text to appear. 30 s at most"
+       },
+       "close": {
+        "type": "boolean",
+        "description": "Closes the window"
+       }
+      }
+     }
+    },
+    "picture": {
+     "type": "boolean",
+     "description": "true always adds one, about 1500 tokens. false never. Default: comes by itself when something changed that the list cannot tell"
+    },
+    "real": {
+     "type": "boolean",
+     "description": "true uses the real mouse and keyboard for every step, for apps that ignore the background way. false never takes them. Default: when needed"
+    },
+    "interrupt": {
+     "type": "boolean",
+     "description": "Do not wait for the user to pause. Only if the user said so"
+    },
+    "window": {
+     "type": [
+      "integer",
+      "string"
+     ],
+     "description": "Id or part of the title. Default: the one used last"
+    }
+   },
+   "required": [
+    "app"
+   ]
+  }
+ }
+]

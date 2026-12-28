@@ -1,0 +1,24 @@
+{
+  "name": "deskhand",
+  "version": "0.3.0",
+  "description": "See and use Windows apps and browsers from Claude Code, in the background when possible",
+  "author": {
+    "name": "eyasbzour"
+  },
+  "repository": "https://github.com/eyasbzour/deskhand",
+  "license": "MIT",
+  "userConfig": {
+    "ask": {
+      "type": "boolean",
+      "title": "Ask before using an app",
+      "default": true,
+      "description": "Claude asks you once per session for every app. Off: it can use any app at once, including your browser with the accounts you are signed in to, and the clipboard. Password managers stay off limits, terminals and Claude stay view only."
+    },
+    "record": {
+      "type": "boolean",
+      "title": "Record what Claude does",
+      "default": false,
+      "description": "Saves every step with a picture of the window as a web page on this PC, in the plugin's data folder under recordings. It includes what Claude types. Nothing is deleted by itself."
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "desk": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/deskhand.exe",
+      "env": {
+        "DESKHAND_ASK": "${user_config.ask}",
+        "DESKHAND_RECORD": "${user_config.record}"
+      }
+    }
+  }
+}
