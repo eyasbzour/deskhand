@@ -362,6 +362,8 @@ fn read(hwnd: Hwnd, layer: usize) -> Win<Vec<Element>> {
         match once() {
             Err(_) if !win::visible(hwnd) => return Ok(vec![]), // a menu that closed while I was reading it
             Err(e) if e.code().0 as u32 == GONE && tries_left > 0 => sleep(Duration::from_millis(100)), // being rebuilt
+            // a browser's list that is just closing: it has no title, and no longer answers
+            Err(_) if win::title(hwnd).is_empty() && win::class_name(hwnd).starts_with("Chrome_WidgetWin") => return Ok(vec![]),
             done => return done,
         }
     }
@@ -409,7 +411,7 @@ pub fn reveal(hwnds: &[Hwnd], name: &str) -> Res<bool> {
         let named = c.uia.CreatePropertyConditionEx(UIA_NamePropertyId, named, PropertyConditionFlags_IgnoreCase)?;
         let wanted = c.uia.CreateAndCondition(&far, &named)?;
         for &hwnd in hwnds {
-            let root = c.uia.ElementFromHandle(HWND(hwnd as _))?;
+            let Ok(root) = c.uia.ElementFromHandle(HWND(hwnd as _)) else { continue }; // a list that is just closing
             if let Ok(found) = root.FindFirst(TreeScope_Descendants, &wanted) {
                 found.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)?.ScrollIntoView()?;
                 return Ok(true);

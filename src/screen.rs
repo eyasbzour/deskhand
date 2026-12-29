@@ -828,6 +828,10 @@ impl Screen {
             if number.is_none() {
                 return refuse(self.unknown(name));
             }
+            let note = "Write element numbers without quotes, that is faster.";
+            if !self.notes.iter().any(|n| n == note) {
+                self.notes.push(note.into());
+            }
         }
         let Some(number) = number else {
             return refuse("A target is an element number, a name on screen or [x, y].");
@@ -853,10 +857,13 @@ impl Screen {
 
     /// Give menus and dialogs a moment to open. A partial match counts only when no exact one shows up.
     fn wait_for(&mut self, name: &str, fits: Fits) -> Res<Option<Rc<Element>>> {
-        let (began, mut revealed, mut patience) = (Instant::now(), false, self.patience);
+        // "12" is most likely the element with that number, but a calendar that is just opening has days with such names
+        let number = name.parse().is_ok_and(|n: u32| self.now.contains(&n));
+        let (began, mut revealed) = (Instant::now(), false);
+        let mut patience = if number { self.patience.min(0.4) } else { self.patience };
         loop {
             let passed = began.elapsed().as_secs_f64();
-            let found = self.named(name, fits, passed >= self.patience / 3.0)?;
+            let found = self.named(name, fits, !number && passed >= self.patience / 3.0)?;
             if found.is_some() || revealed && passed > patience {
                 return Ok(found);
             }

@@ -1,6 +1,6 @@
 {
   "name": "deskhand",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "See and use Windows apps and web pages from Claude Code while you keep working, with scripts for repeated work and Chrome developer tools",
   "author": {
     "name": "eyasbzour"
