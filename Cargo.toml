@@ -7,8 +7,11 @@ publish = false
 
 [dependencies]
 base64 = "0.22"
+csv = "1"
 image = { version = "0.25", default-features = false, features = ["bmp", "png", "jpeg"] }
+rhai = { version = "1.28", default-features = false, features = ["std", "serde", "no_module", "no_custom_syntax", "no_time"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 
 [dependencies.windows]
 version = "0.62"
@@ -23,3 +26,5 @@ features = [
 
 [profile.release]
 strip = true
+lto = true
+codegen-units = 1

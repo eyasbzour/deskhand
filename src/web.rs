@@ -11,6 +11,7 @@ const HARMLESS: [&str; 8] = [
 
 pub fn private(address: &str) -> bool {
     let address = address.to_lowercase();
+    let address = address.split('#').next().unwrap_or_default();
     let scheme = address.split(':').next().unwrap_or_default();
     PRIVATE.contains(&scheme) && !HARMLESS.iter().any(|page| address.trim_end_matches('/') == *page)
 }

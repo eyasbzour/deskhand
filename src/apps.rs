@@ -215,6 +215,9 @@ pub fn similar(name: &str) -> Vec<String> {
 
 /// Open the Start menu entry the user approved by name.
 pub fn launch(key: &str, name: &str) -> Res<()> {
+    if std::env::var_os("DESKHAND_BROWSER_ARGS").is_some() && program_of(key).is_some_and(|exe| exe.to_lowercase().ends_with("\\chrome.exe")) {
+        return launch_page(key, "about:blank", ""); // the self-test must not open the user's own browser
+    }
     let start = start_menu();
     let entry = |name: &str| start.iter().rev().find(|e| e.key == key && e.name.to_lowercase() == name.to_lowercase());
     let Some(entry) = entry(name).or_else(|| entry(&name_of(key, None))) else {
@@ -227,15 +230,21 @@ pub fn launch(key: &str, name: &str) -> Res<()> {
     Ok(())
 }
 
-/// Open a web page in a new window of a browser.
-pub fn launch_page(key: &str, page: &str) -> Res<()> {
+/// The program file of an app.
+pub fn program_of(key: &str) -> Option<String> {
     let open = windows_of(key).first().map(|x| win::program(win::app_pid(x.hwnd)).0);
-    let exe = open.or_else(|| start_menu().iter().find(|e| e.key == key).map(|e| e.target.clone())).unwrap_or_default();
+    open.or_else(|| start_menu().iter().find(|e| e.key == key).map(|e| e.target.clone()))
+}
+
+/// Open a web page in a new window of a browser.
+pub fn launch_page(key: &str, page: &str, more: &str) -> Res<()> {
+    let exe = program_of(key).unwrap_or_default();
     if !exe.to_lowercase().ends_with(".exe") {
         return refuse("I cannot find this browser's program. Ask the user to open it first.");
     }
     // the self-test gives its browser a profile of its own
-    let more = std::env::var("DESKHAND_BROWSER_ARGS").unwrap_or_default();
+    let own = std::env::var("DESKHAND_BROWSER_ARGS").unwrap_or_default();
+    let more = if more.is_empty() { &own } else { more };
     let args = HSTRING::from(format!("{more} --new-window \"{page}\""));
     if unsafe { ShellExecuteW(None, None, &HSTRING::from(exe), &args, None, SW_SHOWNOACTIVATE) }.0 as isize <= 32 {
         return refuse("Windows could not open the browser.");

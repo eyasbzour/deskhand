@@ -59,6 +59,13 @@
       "string"
      ],
      "description": "Id or part of the title. Default: the one used last"
+    },
+    "devtools": {
+     "type": [
+      "string",
+      "integer"
+     ],
+     "description": "For a page opened with devtools: console, network, or the number of a request for its contents"
     }
    },
    "required": []
@@ -69,7 +76,7 @@
  },
  {
   "name": "act",
-  "description": "Use an approved app: runs the steps in order, stops at the first that fails, and returns only what changed on screen. Opens the app if needed and waits 3 s for named targets to appear, so put a whole task in one call. With no steps it opens the app and lists what is there. Works in the background. Steps that need the real mouse or keyboard (drag, right_click, hover, clicks on a canvas, some keys) wait for the user to pause, borrow them and give them back. A target is an element number, a name as shown on screen (list items further down are scrolled to), or [x, y] in the window picture.",
+  "description": "Use an approved app: runs the steps in order, stops at the first that fails, and returns only what changed on screen. Opens the app if needed and waits 3 s for named targets to appear, so put a whole task in one call. With no steps it opens the app and lists what is there. Works in the background. What needs the real mouse or keyboard (hover, most shortcuts, and outside of web pages drag, hold and some clicks) waits for the user to pause, borrows them and gives them back. A target is an element number, a name as shown on screen (list items further down are scrolled to), or [x, y] in the window picture.",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -85,6 +92,14 @@
        "open": {
         "type": "string",
         "description": "Browsers only, first step: web address, for a new window behind the user's. Later steps and calls use that window. close it when done"
+       },
+       "devtools": {
+        "type": "boolean",
+        "description": "With open, Chrome only: a separate signed-out browser where js and look devtools work"
+       },
+       "js": {
+        "type": "string",
+        "description": "JavaScript to run in that page. Returns its value"
        },
        "click": {
         "description": "target. Selects list items"
@@ -161,6 +176,35 @@
    },
    "required": [
     "app"
+   ]
+  }
+ },
+ {
+  "name": "run",
+  "description": "Repeat work in approved apps with one short script instead of many calls or a long list of steps: for every row of a list, or until something shows up. A CSV file is read by the script, so do not read or retype it: for r in rows(\"C:/list.csv\") { fill(\"Name\", r.name); fill(\"Size\", r.size); click(\"Save\"); } find(\"saved\"). rows(path)[0] shows the column names. Stops at the first error and says how far it got. Only what it prints or returns comes back. Rhai, close to JavaScript: let, if, while, for x in list, fn, try/catch, `text ${x}`, but objects are #{a: 1}. Functions, with targets as in act: click(target), double_click, right_click, fill(target, text) replaces what a box contains or chooses from a dropdown list, key(\"enter\"), scroll(pages), wait(seconds or text), open(address), close(), act([steps as objects]), value(target) for what a box or text contains, find(text) for the lines with it, shows(text) for true or false, look(), number(\"1,204 kg\"), rows(path), use_app(name), js(code), devtools(\"network\"), print(x).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "app": {
+     "type": "string"
+    },
+    "code": {
+     "type": "string"
+    },
+    "input": {
+     "description": "Any JSON, in the script as the variable input"
+    },
+    "real": {
+     "type": "boolean",
+     "description": "As for act"
+    },
+    "interrupt": {
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "app",
+    "code"
    ]
   }
  }

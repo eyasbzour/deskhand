@@ -555,7 +555,22 @@ impl Awake {
         let awake = Awake(hwnd);
         awake.on();
         nap(150); // until the browser has noticed
+        for _ in 0..8 {
+            // it hides the page while one of its menus is open, whatever is on top
+            if page_of(hwnd).is_some() || !popups(hwnd).is_empty() {
+                break;
+            }
+            awake.again();
+        }
         Some(awake)
+    }
+
+    /// Sometimes a browser misses it, and its page stays hidden.
+    pub fn again(&self) {
+        self.off();
+        nap(30);
+        self.on();
+        nap(150);
     }
 
     fn on(&self) {
@@ -988,6 +1003,119 @@ pub fn send_key(hwnd: Hwnd, keys: &[u16]) {
         [CTRL, 90] => drop(ask(hwnd, WM_UNDO, 0, 0, 3000)),
         _ => {}
     }
+}
+
+// Browsers, and the many apps built on one, take the mouse and keys for a page as messages. Such a click counts as a real
+// one, but the window stays where it is and the user's mouse and keyboard stay theirs.
+
+/// The part of a window that draws a web page, if it is the one at this point of the screen.
+pub fn page_at(window: Hwnd, (x, y): (f64, f64)) -> Option<Hwnd> {
+    let holds = |&c: &Hwnd| {
+        let (l, t, r, b) = outer(c);
+        class_name(c) == "Chrome_RenderWidgetHostHWND" && visible(c)
+            && l as f64 <= x && x < r as f64 && t as f64 <= y && y < b as f64
+    };
+    children(window).into_iter().find(holds)
+}
+
+pub fn page_of(window: Hwnd) -> Option<Hwnd> {
+    children(window).into_iter().find(|&c| class_name(c) == "Chrome_RenderWidgetHostHWND" && visible(c))
+}
+
+fn inside(page: Hwnd, (x, y): (f64, f64)) -> isize {
+    let mut p = POINT { x: x.round() as i32, y: y.round() as i32 };
+    let _ = unsafe { ScreenToClient(h(page), &mut p) };
+    ((p.y as u16 as isize) << 16) | p.x as u16 as isize
+}
+
+/// How a mouse message says which keys are held. None for keys it has no place for.
+pub fn page_hold(hold: &str) -> Res<Option<usize>> {
+    let keys = if hold.is_empty() { vec![] } else { combos(hold)?.concat() };
+    Ok(keys.iter().try_fold(0, |all, &key| match key {
+        CTRL => Some(all | 8),
+        SHIFT => Some(all | 4),
+        _ => None,
+    }))
+}
+
+/// A browser puts its window in front when it gets a click. While this lives it cannot, and if it managed to all the same,
+/// the user's window comes back at once.
+struct StayBehind {
+    page: Hwnd,
+    had: Hwnd,
+    _lock: Option<FrontLock>,
+}
+
+impl StayBehind {
+    fn new(page: Hwnd) -> StayBehind {
+        let had = front();
+        let behind = had != 0 && root_owner(had) != root_owner(page);
+        StayBehind { page, had, _lock: behind.then(FrontLock::new) }
+    }
+}
+
+impl Drop for StayBehind {
+    fn drop(&mut self) {
+        if self._lock.is_none() {
+            return;
+        }
+        for _ in 0..15 {
+            nap(10); // it answers the click a little later
+            if root_owner(front()) == root_owner(self.page) {
+                hand_front(self.had);
+            }
+        }
+    }
+}
+
+pub fn page_click(page: Hwnd, at: (f64, f64), button: Button, twice: bool, hold: usize) {
+    let _behind = StayBehind::new(page);
+    let l = inside(page, at);
+    let (down, up, double, held) = match button {
+        Button::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, 1),
+        Button::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDBLCLK, 2),
+    };
+    post(page, WM_MOUSEMOVE, hold, l);
+    nap(30); // pages prepare for a click when the mouse arrives
+    for press in [down, double].into_iter().take(1 + twice as usize) {
+        post(page, press, held | hold, l);
+        nap(40);
+        post(page, up, hold, l);
+    }
+}
+
+pub fn page_drag(page: Hwnd, path: &[(f64, f64)]) -> Res<()> {
+    let _behind = StayBehind::new(page);
+    let (first, last) = (path[0], path[path.len() - 1]);
+    post(page, WM_MOUSEMOVE, 0, inside(page, first));
+    post(page, WM_LBUTTONDOWN, 1, inside(page, first));
+    nap(50);
+    let steps = (0.4 / 0.012 / (path.len() - 1) as f64).round().max(1.0) as u32;
+    let mut going = Ok(());
+    'path: for pair in path.windows(2) {
+        let ((x1, y1), (x2, y2)) = (pair[0], pair[1]);
+        for i in 1..=steps {
+            let part = i as f64 / steps as f64;
+            post(page, WM_MOUSEMOVE, 1, inside(page, (x1 + (x2 - x1) * part, y1 + (y2 - y1) * part)));
+            going = pause(0.012);
+            if going.is_err() {
+                break 'path;
+            }
+        }
+    }
+    post(page, WM_LBUTTONUP, 0, inside(page, last));
+    going
+}
+
+pub fn page_text(page: Hwnd, text: &str) {
+    for unit in text.encode_utf16() {
+        post(page, WM_CHAR, unit as usize, 1);
+    }
+}
+
+/// Keys that mean the same wherever the text cursor is: enter, tab, esc, up, down, page up and page down.
+pub fn page_takes(keys: &[u16]) -> bool {
+    matches!(keys, [13 | 9 | 27 | 38 | 40 | 33 | 34])
 }
 
 /// The command behind a shortcut that a classic menu bar shows, such as Save with Ctrl+S. None when it is greyed out,

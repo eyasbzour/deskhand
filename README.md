@@ -30,6 +30,31 @@ changed: Tick me (off) → 4 Tick me (on) | 5 Notes = "Two boxes, please"
 
 Every element keeps its number while the window is open, so Claude looks once and then acts. It gets a picture only when it asks for one, or when something changed that text cannot describe, such as a drawing.
 
+## Scripts for repeated work
+
+For a job that repeats, such as entering a list row by row, Claude can write one short script instead of making a call for every row:
+
+```
+run  app: Google Chrome
+     code: for r in rows("C:/lists/stock.csv") {
+             fill("Name", r.name); fill("Price", r.price); fill("Kind", r.kind);
+             click("Save item");
+           }
+           find("saved")
+```
+
+With a 20-row list, entering the rows into a web form this way added 4,221 tokens to the conversation on average. Without scripts it was 9,821. Single runs vary a lot: 2,039 to 6,222 tokens with scripts and 3,941 to 15,645 without. The average price was $0.0025 instead of $0.0049. Scripts took longer, 75 seconds on average instead of 52. Describing the script tool to Claude costs 533 tokens once per conversation.
+
+This was measured with Haiku 5.5 on 29 December 2026, with 6 runs using scripts and 5 without. Every row was right in all of them. A sixth run without scripts is left out, because a full-screen app slowed it down and it hit the time limit after 7 rows.
+
+A script can only do what Claude could also do step by step, in the apps you approved, and it stops at the first error. It cannot start programs, use the network by itself or write files. The only files it reads are CSV files. It reads them directly, so rules that keep Claude Code from reading a file do not apply to a CSV file there.
+
+## Web pages
+
+Claude opens a page in its own browser window behind yours. There it can click, fill in forms, choose from dropdown lists, right-click and draw, all without your mouse.
+
+Chrome's developer tools work too: JavaScript, the console and network requests. Chrome only allows this in a separate profile, so those pages open in a browser where you are not signed in to anything.
+
 ## Token savings compared with Windows-MCP
 
 <picture>
@@ -46,7 +71,7 @@ Every element keeps its number while the window is open, so Claude looks once an
 | All four | 5,460 tokens, 31 s | 71,454 tokens, 129 s |
 | Price of all four on Haiku 5.5 | $0.0041 | $0.0262 |
 | Done correctly | 5 of 5 | 6 of 7 |
-| Tool descriptions, read once per conversation | 2,088 tokens | 7,889 tokens |
+| Tool descriptions, read once per conversation | 2,754 tokens in 0.4.0 | 7,889 tokens |
 
 That is 92% fewer tokens, in about a quarter of the time.
 
@@ -59,10 +84,12 @@ How this was measured: Claude Haiku 5.5 did each job through the Claude Code com
 | Works while you use the PC | Yes, and borrows the mouse or keyboard for some steps | No, it uses the real mouse and the window in front |
 | Asks you before using an app | Yes, for every app, and you can switch it off | No |
 | Returns after an action | What changed on screen | A short text. The screen is read separately |
-| Browsers | Opens pages in its own window, clicks, fills in forms | Reads page content, clicks with the mouse |
+| Browsers | Opens pages in its own window, clicks, fills in forms, draws | Reads page content, clicks with the mouse |
+| Browser developer tools | Yes, in Chrome | No |
+| Repeated work | Scripts, for example one run per row of a list | Several boxes or items in one call |
 | Clipboard | Yes | Yes |
 | Records what Claude did | Optional, as a page with pictures | No |
-| Shell, files, registry | No. Claude Code has a shell and file tools | Yes |
+| Shell, files, registry | Left to Claude Code, which already has them | Yes |
 | Windows versions | 11, tested on one PC | 10 and 11 |
 | Sends usage statistics | No | Yes, unless you switch it off |
 
@@ -90,9 +117,12 @@ Before it opens an app or borrows the mouse or keyboard, deskhand waits until yo
 
 ## Known limits
 
-- Dropdown lists on web pages, right-clicks, dragging and some keys need the real mouse or keyboard. deskhand waits until you pause, borrows them for a moment and gives them back.
+- Hovering and most keyboard shortcuts need the real mouse or keyboard. So does dragging, except on a drawing area or slider of a web page, and a right-click in some desktop apps. deskhand waits until you pause, borrows them for a moment and gives them back.
 - While it works in a browser window it opened itself, one pixel of that window lies on top of your screen. Browsers stop updating a page that is completely covered.
-- Only Chrome was tested for web pages. Word, Electron apps, screen scaling other than 100% and apps running as administrator are untested.
+- While you are in a full-screen app or the PC is locked, web pages that are covered do not react, and deskhand says so. Desktop apps that are already open do work while the PC is locked. deskhand cannot unlock it.
+- Web pages that are not covered do react while you are in a full-screen app, but in one test each row of a form took 20 seconds instead of 2.
+- The steps that borrow your mouse or keyboard were last tested in version 0.2.0. The tests that run in the background all pass in 0.4.0.
+- Only Chrome was tested for web pages. In Word, opening, reading and clicking work, but typing is untested. Electron apps, screen scaling other than 100% and apps running as administrator are untested.
 
 ## Build and test
 
@@ -102,7 +132,7 @@ python check.py
 python check.py hands
 ```
 
-`build.py` needs Rust and the `ziglang` Python package. The comment at the top of the file says how to install Rust. `check.py` needs Pillow, runs in the background and uses a test window of its own. With `hands` it also borrows your mouse for a few seconds.
+`build.py` needs Rust and the `ziglang` Python package. The comment at the top of the file says how to install Rust. `check.py` needs Pillow, runs in the background and uses a test window and a Chrome profile of its own. With `hands` it also borrows your mouse for a few seconds.
 
 ## License
 

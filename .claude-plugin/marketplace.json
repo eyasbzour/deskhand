@@ -2,5 +2,5 @@
   "name": "deskhand",
   "owner": { "name": "eyasbzour" },
   "description": "The deskhand plugin for Claude Code on Windows",
-  "plugins": [{ "name": "deskhand", "source": "./", "description": "See and use Windows apps and browsers from Claude Code, in the background when possible" }]
+  "plugins": [{ "name": "deskhand", "source": "./", "description": "See and use Windows apps and web pages from Claude Code while you keep working, with scripts for repeated work and Chrome developer tools" }]
 }

@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use crate::uia::{self, Can, Element, Id};
 use crate::web;
-use crate::win::{self, refuse, Area, Hwnd, Res, Shot};
+use crate::win::{self, refuse, Area, Hwnd, No, Res, Shot};
 
 // how much of a busy window to spell out
 const PER_KIND: usize = 50;
@@ -46,6 +46,16 @@ pub fn shorten(text: &str) -> String {
 fn plain(name: &str) -> String {
     let name = tidy(name).to_lowercase().replace(['…', '&'], "").replace("...", "").replace(['’', '‘'], "'");
     name.trim_matches([' ', ':']).into()
+}
+
+/// The name of an element as Claude would say it. Menu entries of browsers end with their shortcut, as in "Reload Ctrl+R".
+fn said(e: &Element) -> String {
+    let name = plain(&e.name);
+    let keys = |word: &str| ["ctrl+", "alt+", "shift+"].iter().any(|key| word.starts_with(key));
+    match name.match_indices(' ').find(|(at, _)| e.kind == "menu" && keys(&name[at + 1..])) {
+        Some((at, _)) => plain(&name[..at]),
+        None => name,
+    }
 }
 
 /// A file name the way Explorer shows it, without the ending.
@@ -179,6 +189,7 @@ pub struct Screen {
     pub private: bool,    // the browser shows something Claude may not see
     frame: Option<Frame>,
     pub focus: Option<u32>, // number of the box or list item used last
+    pub list: Option<Rc<Element>>, // a drop-down list that was clicked but does not show its choices
     pub patience: f64,      // seconds a name gets to show up
     pub notes: Vec<String>,
 }
@@ -203,6 +214,7 @@ impl Screen {
             layers: vec![],
             frame: None,
             focus: None,
+            list: None,
             patience: 3.0,
             notes: vec![],
         }
@@ -211,6 +223,9 @@ impl Screen {
     // ------------------------------------------------------------ reading
 
     pub fn read(&mut self) -> Res<()> {
+        if self.awake.is_some() {
+            self.page(); // a hidden page would look empty
+        }
         let mut layers = win::popups(self.hwnd);
         // Behind a dialog that has to be answered first, nothing in the window can be used.
         if win::enabled(self.hwnd) || layers.is_empty() {
@@ -528,7 +543,7 @@ impl Screen {
                     } else {
                         format!("{} → ", known.0)
                     };
-                    changed.push(was + &self.say_news(n, &known.1));
+                    changed.push(was + self.say_news(n, &known.1).as_str());
                 }
                 Some(_) if !before.contains_key(&n) => back.push(n),
                 Some(_) => {}
@@ -545,7 +560,7 @@ impl Screen {
         let some = |names: Vec<String>, most: usize| {
             let more = names.len().saturating_sub(most);
             let more = if more > 0 { format!(" | +{more} more") } else { String::new() };
-            names[..names.len().min(most)].join(" | ") + &more
+            names[..names.len().min(most)].join(" | ") + more.as_str()
         };
         if !back.is_empty() {
             // Claude has the details from before
@@ -566,7 +581,7 @@ impl Screen {
 
     /// Read until the app has reacted and come to rest, for two seconds at most. Returns the new picture.
     /// After a link that is eight seconds, because pages can take that long to come.
-    pub fn settle(&mut self, start: &State, shot: &Option<Shot>) -> Res<Option<Shot>> {
+    pub fn settle(&mut self, start: &State, shot: &Option<Shot>, patient: bool) -> Res<Option<Shot>> {
         let (began, mut last) = (Instant::now(), None);
         loop {
             win::pause(0.1)?;
@@ -580,7 +595,7 @@ impl Screen {
             let passed = began.elapsed().as_secs_f64();
             // some apps never stop moving
             let at_rest = last.as_ref().is_some_and(|l: &(State, _)| now.0 == l.0 && (now.1 == l.1 || passed > 0.8));
-            let (short, long) = if self.leaving { (8.0, 8.0) } else { (1.0, 2.0) };
+            let (short, long) = if self.leaving { (8.0, 8.0) } else if patient { (1.0, 2.0) } else { (0.1, 1.0) };
             if at_rest && (passed > short || moved) || passed > long {
                 if now.0.pages != start.pages {
                     self.arrive()?;
@@ -636,6 +651,19 @@ impl Screen {
             Some(awake) => awake.picture(),
             None => win::picture(self.hwnd),
         }
+    }
+
+    /// A page that nothing of can be seen takes no clicks, and it is not woken over a full-screen app.
+    pub fn must_be_awake(&self) -> Res<()> {
+        let why = match (win::locked(), win::fullscreen()) {
+            (true, _) => "The PC is locked, and until the user unlocks it",
+            (_, true) => "The user is in a full-screen app, and until they leave it",
+            _ => return Ok(()),
+        };
+        if self.browser && !self.menu_open() && self.page().is_none() {
+            return refuse(format!("{why} the browser does not react to this. Try again later."));
+        }
+        Ok(())
     }
 
     pub fn wake(&mut self) {
@@ -743,7 +771,42 @@ impl Screen {
 
     /// True while a menu or dialog is open over the window.
     pub fn covered(&self) -> bool {
-        self.layers.first().is_some_and(|(hwnd, _)| *hwnd != self.hwnd)
+        // in the background a browser window can lie above its own menu
+        self.browser && self.layers.len() > 1 || self.layers.first().is_some_and(|(hwnd, _)| *hwnd != self.hwnd)
+    }
+
+    /// The part of the window that draws a web page. In a browser it is gone for a moment after the window was woken, and
+    /// sometimes it has to be woken again.
+    pub fn page(&self) -> Option<Hwnd> {
+        // it stays hidden while one of the browser's own menus is open
+        let tries = if self.browser && win::popups(self.hwnd).is_empty() { 60 } else { 1 };
+        (0..tries).find_map(|n| {
+            match &self.awake {
+                Some(awake) if n % 8 == 7 => awake.again(),
+                _ if n > 0 => std::thread::sleep(std::time::Duration::from_millis(25)),
+                _ => {}
+            }
+            win::page_of(self.hwnd)
+        })
+    }
+
+    /// Where keys for an open menu or list go. Without a page the browser's window passes them on.
+    pub fn menu_keys(&self) -> Option<Hwnd> {
+        self.menu_open().then(|| self.page().unwrap_or(self.hwnd))
+    }
+
+    /// True while a browser shows one of its own menus or lists. Unlike dialogs they have no title.
+    pub fn menu_open(&self) -> bool {
+        self.browser && self.layers.iter().any(|(hwnd, title)| *hwnd != self.hwnd && title.is_empty())
+    }
+
+    pub fn slider_at(&self, x: f64, y: f64) -> bool {
+        self.on_now().any(|e| e.kind == "slider" && e.holds(x, y))
+    }
+
+    /// True when something has exactly this name.
+    pub fn has(&mut self, name: &str) -> bool {
+        self.on_now().any(|e| plain(&e.name) == plain(name))
     }
 
     /// The element for a number, a name on screen or [x, y]. None when nothing at [x, y] fits.
@@ -779,6 +842,15 @@ impl Screen {
         })
     }
 
+    /// What a box contains, or the text of anything else.
+    pub fn value(&mut self, what: &Value) -> Res<String> {
+        let e = self.target(what, &|e| e.is_box())?.ok_or_else(|| No::Refused("Nothing is at that spot.".into()))?;
+        if e.password {
+            return refuse(uia::PASSWORD);
+        }
+        Ok(if e.is_box() { uia::value(&e)? } else { e.name.clone() })
+    }
+
     /// Give menus and dialogs a moment to open. A partial match counts only when no exact one shows up.
     fn wait_for(&mut self, name: &str, fits: Fits) -> Res<Option<Rc<Element>>> {
         let (began, mut revealed, mut patience) = (Instant::now(), false, self.patience);
@@ -807,7 +879,7 @@ impl Screen {
         let ways: [&dyn Fn(&str) -> bool; 3] = [&|text| text == want, &|text| text == short, &|text| text.contains(&want)];
         for (way, matches) in ways[..2 + partly as usize].iter().enumerate() {
             let mut hits: Vec<u32> = vec![];
-            for n in self.now.iter().filter(|n| matches(&plain(&self.elements[n].name))) {
+            for n in self.now.iter().filter(|n| matches(&said(&self.elements[n]))) {
                 if way == 2 && self.aside.contains(n) {
                     continue; // too easy to press by mistake
                 }
@@ -827,7 +899,7 @@ impl Screen {
             match hits[..] {
                 [] => {}
                 [n] => {
-                    let found = plain(&self.elements[&n].name);
+                    let found = said(&self.elements[&n]);
                     if found != want && found != short {
                         let note = format!("\"{name}\" matched {}.", self.say(n));
                         self.notes.push(note);

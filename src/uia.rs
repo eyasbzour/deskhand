@@ -373,7 +373,9 @@ pub fn elements(hwnds: &[Hwnd]) -> Res<Vec<Rc<Element>>> {
     let (mut out, mut seen, mut ids) = (Vec::<Rc<Element>>::new(), HashMap::new(), HashSet::new());
     for (layer, &hwnd) in hwnds.iter().enumerate() {
         let mut found = read(hwnd, layer)?;
-        if win::class_name(hwnd).starts_with("Chrome_WidgetWin") && !found.iter().any(|e| e.kind == "document") {
+        // open lists and menus have no title, and never a page inside
+        let chromium = win::class_name(hwnd).starts_with("Chrome_WidgetWin") && !win::title(hwnd).is_empty();
+        if chromium && !found.iter().any(|e| e.kind == "document") {
             sleep(Duration::from_millis(700)); // Chromium builds this list only after someone first asks for it
             found = read(hwnd, layer)?;
         }
@@ -550,6 +552,52 @@ pub fn place(e: &Element) -> Res<(f64, f64)> {
         }
         Ok(((r.left + r.right).div_euclid(2) as f64, (r.top + r.bottom).div_euclid(2) as f64))
     }
+}
+
+/// Bring something on a page into view, so that there is a place to click.
+pub fn into_view(e: &Element) {
+    if let Ok(pattern) = e.pattern::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId) {
+        let _ = unsafe { pattern.ScrollIntoView() };
+    }
+}
+
+/// Open the menu of a right-click without the mouse.
+pub fn context_menu(e: &Element) -> Res<()> {
+    let done = e.raw.cast::<IUIAutomationElement3>().and_then(|raw| unsafe { raw.ShowContextMenu() });
+    done.map_err(|_| No::NeedsHands(format!("{e} opens no menu in the background.")))
+}
+
+/// True when text can be typed into it. A drop-down list of a web page only offers its choices.
+pub fn takes_text(e: &Element) -> bool {
+    unsafe { e.raw.GetCurrentPattern(UIA_TextPatternId) }.is_ok()
+}
+
+/// What a drop-down list shows right now.
+pub fn chosen(e: &Element) -> Res<String> {
+    Ok(unsafe { e.pattern::<IUIAutomationValuePattern>(UIA_ValuePatternId)?.CurrentValue()? }.to_string())
+}
+
+/// True when a drag may start at this point of a page without a mouse: on a canvas. On links, pictures and boxes that can
+/// be moved, Windows would take over the drag, and that follows the real mouse into whatever window lies under it.
+pub fn canvas_at(hwnd: Hwnd, x: f64, y: f64) -> Res<bool> {
+    with(|c| unsafe {
+        let pictures = c.uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_ImageControlTypeId.0))?;
+        let links = c.uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_HyperlinkControlTypeId.0))?;
+        let found = c.uia.ElementFromHandle(HWND(hwnd as _))?.FindAll(TreeScope_Descendants, &c.uia.CreateOrCondition(&pictures, &links)?)?;
+        let mut canvas = false;
+        for i in 0..found.Length()? {
+            let e = found.GetElement(i)?;
+            let r = e.CurrentBoundingRectangle()?;
+            if r.left as f64 <= x && x < r.right as f64 && r.top as f64 <= y && y < r.bottom as f64 {
+                // browsers call a canvas "image" and a picture "graphic"
+                if e.CurrentLocalizedControlType()? != "image" {
+                    return Ok(false);
+                }
+                canvas = true;
+            }
+        }
+        Ok(canvas)
+    })
 }
 
 pub fn focus(e: &Element) -> Res<()> {

@@ -2,6 +2,7 @@
 
 python check.py          background only: nobody at the PC notices. Uses Chrome with a new, empty profile, not the user's,
                          and never Edge, which signs a new profile in to the user's Microsoft account by itself.
+python check.py web      only the parts named: protocol, looking, acting, typing, web, scripts
 python check.py hands    also borrows the real mouse and keyboard for a few seconds
 """
 import base64
@@ -140,6 +141,15 @@ def fullscreen():
 failures = 0
 
 
+def locked():
+    """Windows numbers it the other way round than one would think: 0 is locked."""
+    data, size = ctypes.c_void_p(), ctypes.c_ulong()
+    ctypes.windll.wtsapi32.WTSQuerySessionInformationW(None, -1, 25, ctypes.byref(data), ctypes.byref(size))
+    flags = struct.unpack("<5i", ctypes.string_at(data, 20))[4]
+    ctypes.windll.wtsapi32.WTSFreeMemory(data)
+    return flags == 0
+
+
 def expect(what, good, detail=""):
     global failures
     failures += not good
@@ -254,7 +264,7 @@ def protocol(desk, window, app):
                       env={**os.environ, "DESKHAND_ASK": "false", "DESKHAND_RECORD": "true", "CLAUDE_PLUGIN_DATA": folder})
         names = [t["name"] for t in free.ask("tools/list")["result"]["tools"]]
         text, _ = free.tool("act", app=app, steps=[{"type": "<b>&", "in": "Notes", "replace": True}])
-        expect("asks for nothing when the user switched that off", names == ["look", "act"] and "<b>&" in text, (names, text))
+        expect("asks for nothing when the user switched that off", names == ["look", "act", "run"] and "<b>&" in text, (names, text))
         text, _ = free.tool("look", app="Windows Security")
         expect("keeps password apps closed even then", "never available" in text, text)
         free.process.stdin.close()
@@ -299,17 +309,21 @@ def hands(desk, window, app):
 
 
 PAGE = """<!doctype html><title>Desk test</title><h1>Orders</h1><p>There are 3 open orders.</p>
-<a href=/two>Go to page two</a> <a href=chrome://settings>x</a>
+<a href=/two style="background:#d0f">Go to page two</a> <a href=chrome://settings>x</a>
 <form onsubmit="event.preventDefault();say('sent '+n.value+' '+s.value+' '+t.checked)"><label>Name <input id=n></label>
 <label>Password <input type=password value=hunter2></label><label><input id=t type=checkbox>Express</label>
-<label>Size <select id=s><option>Small<option>Large</select></label><button>Send order</button></form>
+<label>Size <select id=s><option>Small<option>Medium<option>Large</select></label><button>Send order</button></form>
+<canvas id=c width=300 height=100 style="background:#0cc863;display:block"></canvas><b id=m>Own menu</b>
 <p id=o>nothing yet</p><div style=height:3000px></div><button onclick="say('bottom')">Very bottom</button>
-<script>function say(x){o.textContent=x;fetch('/say?'+encodeURIComponent(x))}</script>"""
+<script>function say(x){o.textContent=x;fetch('/say?'+encodeURIComponent(x))}
+let far=0;c.onmousemove=e=>{far+=e.buttons};c.onmouseup=e=>{say('drew '+e.offsetX+','+e.offsetY+(far>9?' in steps':'')+(e.ctrlKey?' ctrl':''));far=0}
+m.oncontextmenu=e=>{e.preventDefault();say('own menu')}
+s.onchange=()=>{if(s.value=='Medium')missingThing()}</script>"""
 CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 
 
-def web():
-    """Web pages in a browser window that stays behind the others."""
+def browser(part):
+    """Runs one part with a test site, a server and a Chrome of its own, whose window stays behind the others."""
     said = []
 
     class Site(http.server.BaseHTTPRequestHandler):
@@ -320,7 +334,8 @@ def web():
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
-            self.wfile.write((PAGE if path == "/" else "<!doctype html><title>Page two</title><h1>Second page</h1>").encode())
+            pages = {"/": PAGE, "/data": '{"open": 3}'}
+            self.wfile.write(pages.get(path, "<!doctype html><title>Page two</title><h1>Second page</h1>").encode())
 
         def log_message(self, *_):
             pass
@@ -332,53 +347,24 @@ def web():
     args = (f'--user-data-dir="{profile}" --no-first-run --no-default-browser-check --disable-sync --disable-extensions '
             f'--allow-browser-signin=false --ignore-certificate-errors --host-resolver-rules="MAP test.claude.ai 127.0.0.1:{port}"')
     first = subprocess.Popen(f'"{CHROME}" {args} --no-startup-window')
-    desk = Server(os.path.join(HERE, "bin", "deskhand.exe"), env={**os.environ, "DESKHAND_BROWSER_ARGS": args})
-    had, app = front(), "Google Chrome"
+    desk = Server(os.path.join(HERE, "bin", "deskhand.exe"),
+                  env={**os.environ, "DESKHAND_BROWSER_ARGS": args, "CLAUDE_PLUGIN_DATA": profile})
+    app = "Google Chrome"
 
     def act(*steps, **options):
+        for _ in range(600):  # the user comes first: over a full-screen app nothing opens and no page wakes up
+            if not fullscreen():
+                break
+            time.sleep(0.1)
         said.clear()
         text, shot = desk.tool("act", app=app, steps=list(steps), **options)
         time.sleep(0.3)
         return text, shot, list(said)
 
     try:
-        text, _ = desk.tool("act", app=app, steps=[{"open": f"http://127.0.0.1:{port}/"}])
-        expect("web: refuses an unapproved browser", "not approved" in text, text)
-        desk.tool("request_access", apps=["Clipboard", app], reason="test")
-        start = time.monotonic()
-        text, shot, _ = act({"open": f"http://127.0.0.1:{port}/"})
-        expect("web: opens a page behind the others and lists it", all(n in text for n in ("Desk test", "3 open orders", "Send order"))
-               and "hunter2" not in text and not shot, text)
-        expect("web: leaves the browser's own buttons out", "Reload" not in text and "Address and search" not in text, text)
-        print(f"      opened in {time.monotonic() - start:.1f} s, {len(text)} characters")
-        text, shot, heard = act({"type": "Zoë 14:30", "in": "Name"}, {"click": "Express"}, {"click": "Send order"}, real=False)
-        expect("web: fills in and sends a form in the background", heard == ["sent Zoë 14:30 Small true"] and "sent Zoë" in text, (heard, text))
-        text, _, heard = act({"click": "Size"}, {"click": "Large"}, {"click": "Send order"}, real=HANDS or False)
-        good = heard == ["sent Zoë 14:30 Large true"] if HANDS else "only in the window in front" in text and not heard
-        expect("web: chooses from a list with the mouse, or says it needs it", good, (heard, text))
-        text, _, heard = act({"type": "x", "in": "Password"}, real=False)
-        expect("web: refuses to type a password", "password" in text and "Stopped" in text, text)
-        text, _, heard = act({"click": "Very bottom"}, real=False)
-        expect("web: scrolls to a button further down", heard == ["bottom"], (heard, text))
-        text, _, _ = act({"click": "Go to page two"}, real=False)
-        expect("web: follows a link and says where it went", "Second page" in text and "/two" in text and len(text) < 400, text)
-        text, shot = desk.tool("look", app=app, picture=True)
-        expect("web: draws the page although other windows cover it", shot and len(set(shot.crop((0, 90, 400, 260)).get_flattened_data())) > 5, text)
-        text, _, _ = act({"open": "javascript:alert(1)"}, {"click": "x"})
-        expect("web: opens only web addresses", "Page two" not in text and "Desk test" not in text, text)
-        text, _, heard = act({"click": "Send order"}, {"open": f"http://127.0.0.1:{port}/"})
-        expect("web: open has to come first", "first" in text and not heard, text)
-        text, shot, _ = act({"click": "Chrome"}, {"click": "Settings"}, {"wait": 1}, real=False, picture=True)
-        seen, view = desk.tool("look", app=app, picture=True)
-        expect("web: keeps the browser's settings and passwords closed", "never available" in text and "never available" in seen
-               and not shot and not view and "Autofill" not in text + seen, (text, seen))
-        text, _, heard = act({"close": True})
-        expect("web: closes its window", "closed" in text, text)
-        text, _, heard = act({"open": f"http://test.claude.ai:{port}/"}, {"click": "Send order"})
-        expect("web: never clicks on Claude's own pages", "view only" in text and not heard, (heard, text))
-        expect("web: kept the focus where it was", front() == had, (title(front()), title(had)))
+        part(desk, app, act, port)
     except Exception as error:
-        expect("web ran to the end", False, repr(error))
+        expect(f"{part.__name__} ran to the end", False, repr(error))
     finally:
         desk.process.stdin.close()
         desk.process.wait(10)
@@ -389,6 +375,112 @@ def web():
         site.shutdown()
         time.sleep(1)
         shutil.rmtree(profile, ignore_errors=True)
+
+
+def web(desk, app, act, port):
+    """Web pages."""
+    had = front()
+    text, _ = desk.tool("act", app=app, steps=[{"open": f"http://127.0.0.1:{port}/"}])
+    expect("web: refuses an unapproved browser", "not approved" in text, text)
+    desk.tool("request_access", apps=["Clipboard", app], reason="test")
+    start = time.monotonic()
+    text, shot, _ = act({"open": f"http://127.0.0.1:{port}/"})
+    expect("web: opens a page behind the others and lists it", all(n in text for n in ("Desk test", "3 open orders", "Send order"))
+           and "hunter2" not in text and not shot, text)
+    expect("web: leaves the browser's own buttons out", "Reload" not in text and "Address and search" not in text, text)
+    print(f"      opened in {time.monotonic() - start:.1f} s, {len(text)} characters")
+    text, shot, heard = act({"type": "Zoë 14:30", "in": "Name"}, {"click": "Express"}, {"click": "Send order"}, real=False)
+    expect("web: fills in and sends a form in the background", heard == ["sent Zoë 14:30 Small true"] and "sent Zoë" in text, (heard, text))
+    text, _, heard = act({"click": "Size"}, {"click": "Large"}, {"click": "Send order"}, real=HANDS or False)
+    expect("web: chooses from a drop-down list", heard == ["sent Zoë 14:30 Large true"], (heard, text))
+    text, _, heard = act({"type": "Small", "in": "Size"}, {"type": "Ann", "in": "Name", "replace": True}, {"key": "enter"}, real=False)
+    expect("web: sets a list like a box, and sends with enter", heard == ["sent Ann Small true"], (heard, text))
+    text, _, heard = act({"right_click": "Own menu"}, real=False)
+    expect("web: right-clicks", heard == ["own menu"], (heard, text))
+    text, _, _ = act({"right_click": "Orders"}, real=False)
+    after, _, _ = act({"key": "esc"}, real=False)
+    expect("web: opens the browser's menu and closes it again", "new menu" in text and "Ctrl+P" in text and "menu closed" in after, (text, after))
+    text, _, _ = act({"right_click": "Orders"}, {"click": "Reload"}, real=False)
+    after, _, heard = act({"click": "Send order"}, real=False)
+    expect("web: chooses from the browser's menu, which then closes", heard == ["sent  Small false"], (heard, text, after))
+    _, shot = desk.tool("look", app=app, picture=True)
+
+    def corner(colour):
+        """Top left corner of the first thing in this colour. Colours can be a little off in a picture."""
+        near = lambda at: sum(abs(a - b) for a, b in zip(shot.getpixel(at), colour)) < 30
+        return next((x, y) for y in range(shot.height) for x in range(shot.width) if near((x, y)))
+
+    (left, top), link = corner(GREEN), corner((221, 0, 255))
+    text, _, heard = act({"drag": [[left + 20, top + 20], [left + 150, top + 70], [left + 220, top + 30]]}, real=False)
+    drawn = [int(n) for n in re.findall(r"\d+", heard[0])] if heard else [0, 0]
+    expect("web: draws on a page", heard and heard[0].endswith("in steps") and 218 <= drawn[0] <= 226 and 28 <= drawn[1] <= 36, (heard, text))
+    text, _, heard = act({"click": [left + 50, top + 50], "hold": "ctrl"}, real=False)
+    expect("web: clicks a spot while a key is held", heard and heard[0].endswith("ctrl"), (heard, text))
+    text, _, heard = act({"drag": [[link[0] + 30, link[1] + 8], [left + 50, top + 50]]}, real=False)
+    expect("web: never drags a link without the user's mouse", "needs the real mouse" in text and not heard, (heard, text))
+    text, _, heard = act({"type": "x", "in": "Password"}, real=False)
+    expect("web: refuses to type a password", "password" in text and "Stopped" in text, text)
+    text, _, heard = act({"click": "Very bottom"}, real=False)
+    expect("web: scrolls to a button further down", heard == ["bottom"], (heard, text))
+    text, _, _ = act({"click": "Go to page two"}, real=False)
+    expect("web: follows a link and says where it went", "Second page" in text and "/two" in text and len(text) < 400, text)
+    text, shot = desk.tool("look", app=app, picture=True)
+    expect("web: draws the page although other windows cover it", shot and len(set(shot.crop((0, 90, 400, 260)).get_flattened_data())) > 5, text)
+    text, _, _ = act({"open": "javascript:alert(1)"}, {"click": "x"})
+    expect("web: opens only web addresses", "Page two" not in text and "Desk test" not in text, text)
+    text, _, heard = act({"click": "Send order"}, {"open": f"http://127.0.0.1:{port}/"})
+    expect("web: open has to come first", "first" in text and not heard, text)
+    text, shot, _ = act({"click": "Chrome"}, {"click": "Settings"}, {"wait": 1}, real=False, picture=True)
+    seen, view = desk.tool("look", app=app, picture=True)
+    expect("web: keeps the browser's settings and passwords closed", "never available" in text and "never available" in seen
+           and not shot and not view and "Autofill" not in text + seen, (text, seen))
+    text, _, heard = act({"close": True})
+    expect("web: closes its window", "closed" in text, text)
+    text, _, heard = act({"open": f"http://test.claude.ai:{port}/"}, {"click": "Send order"})
+    expect("web: never clicks on Claude's own pages", "view only" in text and not heard, (heard, text))
+    expect("web: kept the focus where it was", front() == had, (title(front()), title(had)))
+
+
+def scripts(desk, app, act, port):
+    """Developer tools and scripts, on pages in Chrome."""
+    had, page = front(), f"http://127.0.0.1:{port}/"
+
+    def run(code, **options):
+        return desk.tool("run", app=app, code=code, **options)[0]
+
+    expect("run: refuses an unapproved app", "not approved" in run("click(1)"))
+    desk.tool("request_access", apps=[app], reason="test")
+    text, _, _ = act({"open": page})
+    expect("devtools: only in the browser opened for it", "devtools" in act({"js": "1"})[0])
+    act({"close": True})
+    text, _, _ = act({"open": page, "devtools": True})
+    expect("devtools: opens a page", "Desk test" in text and "3 open orders" in text, text)
+    text, _, _ = act({"js": "document.title"}, {"js": "await fetch('/data').then(r => r.json())"})
+    expect("devtools: runs JavaScript", "js: Desk test" in text and 'js: {"open":3}' in text, text)
+    requests, _ = desk.tool("look", app=app, devtools="network")
+    found = re.search(r"^(\d+) fetch GET \S+/data: 200", requests, re.M)
+    expect("devtools: shows requests and what came back", found and '{"open": 3}' in desk.tool("look", app=app, devtools=int(found[1]))[0], requests)
+    text, _, _ = act({"type": "Medium", "in": "Size"}, real=False)
+    expect("devtools: reports a new error by itself", "missingThing is not defined" in text, text)
+    expect("devtools: shows the console", "missingThing" in desk.tool("look", app=app, devtools="console")[0])
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "orders.csv")
+        with open(path, "w", encoding="utf-8") as file:
+            file.write("name;size\nZoë;Large\n\"Ann; B\";Small\nمرحبا;Large\n")
+        start = time.monotonic()
+        text = run("""let sent = [];
+            for r in rows(input.path) { fill("Name", r.name); fill("Size", r.size); click("Send order"); sent.push(find("sent ")); }
+            print(sent.len()); value("Name")""", input={"path": path}, real=False)
+        took = time.monotonic() - start
+    expect("run: does the same for every row of a file", text == "3\nمرحبا\nDone, 9 actions.", text)
+    print(f"      9 actions in {took:.1f} s")
+    text = run('fill("Name", "a");\nclick("No such thing");\nfill("Name", "b")', real=False)
+    expect("run: stops at the first error and says where", "in line 2 after 1 action" in text and "No such thing" in text
+           and 'Name = "a"' in desk.tool("look", app=app, find="Name")[0], text)
+    expect("run: reaches no other files and no other apps", all("Stopped" in run(code) for code in (
+        'rows("C:/Windows/win.ini")', 'use_app("Notepad"); look()', 'import "x" as x;', 'eval("1")')))
+    text, _, _ = act({"close": True})
+    expect("run: kept the focus where it was", front() == had and "closed" in text, (title(front()), title(had), text))
 
 
 def on_own_station(jobs):
@@ -504,6 +596,7 @@ def run(part, exe):
 
 
 def main():
+    only = [name for name in sys.argv[1:] if name != "hands"]
     folder = os.path.join(tempfile.gettempdir(), "deskhand-check")
     os.makedirs(folder, exist_ok=True)
     source, exe = os.path.join(folder, "check.cs"), os.path.join(folder, "deskhand-check.exe")
@@ -512,16 +605,21 @@ def main():
     subprocess.run([r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe", "/nologo", "/target:winexe",
                     f"/out:{exe}", source], check=True)
     parts = [threading.Thread(target=run, args=(part, exe)) for part in ([hands] if HANDS else [protocol, looking, acting, typing])]
-    if os.path.exists(CHROME) and not HANDS:
-        parts.append(threading.Thread(target=web))
-    if not HANDS:
+    if only:
+        parts = [threading.Thread(target=run, args=(part, exe)) for part in (protocol, looking, acting, typing) if part.__name__ in only]
+    if locked():
+        print("The PC is locked, so the clipboard and web pages are left out.")
+    elif os.path.exists(CHROME) and not HANDS:
+        # one after the other, because each could take a new window of the other for its own
+        parts.append(threading.Thread(target=lambda: [browser(part) for part in (web, scripts) if not only or part.__name__ in only]))
+    if not HANDS and not only and not locked():
         clipboard()
     for part in parts:
         part.start()
     for part in parts:
         part.join()
     if os.path.exists(CHROME) and HANDS:
-        web()  # one after the other, because there is only one mouse
+        browser(web)  # one after the other, because there is only one mouse
     expect("left the focus alone", not title(front()).startswith("deskhand"))
     print("all good" if not failures else f"{failures} failed")
     return failures

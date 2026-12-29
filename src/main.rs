@@ -1,12 +1,14 @@
 //! deskhand: an MCP server that lets Claude see and use Windows apps, one approved app at a time.
 mod apps;
+mod code;
+mod dev;
 mod record;
 mod screen;
 mod uia;
 mod web;
 mod win;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::env;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -18,6 +20,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 
 use apps::Limit;
+use dev::Dev;
 use record::Record;
 use screen::{point, Fits, Screen};
 use uia::{Can, Element};
@@ -35,8 +38,8 @@ const MANIFEST: &str = include_str!("../.claude-plugin/plugin.json");
 
 const ASLEEP: &str =
     "The PC is locked, and Windows only shows this app once the user has unlocked it. It will then be open.";
-const VERBS: [&str; 11] =
-    ["open", "click", "double_click", "right_click", "hover", "type", "key", "scroll", "drag", "wait", "close"];
+const VERBS: [&str; 12] =
+    ["open", "js", "click", "double_click", "right_click", "hover", "type", "key", "scroll", "drag", "wait", "close"];
 
 type Args = Map<String, Value>;
 
@@ -54,10 +57,27 @@ struct Desk {
     record: Option<Record>,
     approved: Vec<(String, String)>, // app key and name. Lives as long as this process, which is one session.
     screens: Vec<Screen>,            // last used last
+    devs: HashMap<Hwnd, Dev>,        // windows with developer tools
+    script: bool,                    // a script is running
+    place: PathBuf,                  // for recordings and the browser profile
     asleep: HashSet<String>,         // Store apps opened while the PC was locked. Their window comes with the unlock.
 }
 
 impl Desk {
+    /// Knows no app and asks for every one.
+    fn empty() -> Desk {
+        Desk {
+            asks: true,
+            record: None,
+            approved: vec![],
+            screens: vec![],
+            devs: HashMap::new(),
+            script: false,
+            place: PathBuf::new(),
+            asleep: HashSet::new(),
+        }
+    }
+
     /// Settings come from .mcp.json, where Claude Code fills in what the user chose. Anything unclear means asking.
     fn new() -> Desk {
         let setting = |name| env::var(name).unwrap_or_default().trim().to_lowercase();
@@ -65,9 +85,9 @@ impl Desk {
         Desk {
             asks: setting("DESKHAND_ASK") != "false",
             record: (setting("DESKHAND_RECORD") == "true").then(|| Record::new(place.join("recordings"))),
-            approved: vec![],
-            screens: vec![],
-            asleep: HashSet::new(),
+            script: false,
+            place,
+            ..Desk::empty()
         }
     }
 }
@@ -188,6 +208,7 @@ impl Desk {
     /// Work with what is known about a window, which becomes the one used last.
     fn on_screen<T>(&mut self, hwnd: Hwnd, work: impl FnOnce(&mut Desk, &mut Screen) -> T) -> T {
         self.screens.retain(|s| s.hwnd == hwnd || win::exists(s.hwnd));
+        self.devs.retain(|&hwnd, _| win::exists(hwnd));
         let known = self.screens.iter().position(|s| s.hwnd == hwnd).map(|at| self.screens.remove(at));
         let mut screen = known.unwrap_or_else(|| Screen::new(hwnd, apps::browser(&apps::key_of(hwnd))));
         let done = work(self, &mut screen);
@@ -197,7 +218,7 @@ impl Desk {
     }
 
     /// Open an app that has no window yet, or a web page in a new window, and leave the user's window in front.
-    fn open_app(&mut self, key: &str, name: &str, page: Option<&str>, polite: bool) -> Res<Vec<Window>> {
+    fn open_app(&mut self, key: &str, name: &str, page: Option<&str>, more: &str, polite: bool) -> Res<Vec<Window>> {
         if self.asleep.contains(key) && win::locked() {
             return refuse(ASLEEP); // opening it again would only leave the user with several
         }
@@ -209,7 +230,7 @@ impl Desk {
         let old = apps::windows_of(key);
         let _lock = win::FrontLock::new();
         match page {
-            Some(page) => apps::launch_page(key, page)?,
+            Some(page) => apps::launch_page(key, page, more)?,
             None => apps::launch(key, name)?,
         }
         let end = Instant::now() + Duration::from_secs(15);
@@ -243,6 +264,43 @@ impl Desk {
     }
 }
 
+impl Desk {
+    /// Open a page in Chrome with a profile of deskhand's own, where Claude can use the developer tools.
+    fn open_with_tools(&mut self, key: &str, name: &str, page: &str, polite: bool) -> Res<Vec<Window>> {
+        if apps::program_of(key).is_none_or(|exe| !exe.to_lowercase().ends_with("\\chrome.exe")) {
+            return refuse("Developer tools work in Google Chrome only."); // Edge signs a new profile in by itself
+        }
+        let profile = self.place.join("browser");
+        let before = dev::open_pages(&profile);
+        let windows = self.open_app(key, name, Some(dev::BLANK), &dev::arguments(&profile), polite)?;
+        let mut dev = Dev::connect(&profile, &before)?;
+        dev.go(page)?;
+        self.devs.insert(windows[0].hwnd, dev);
+        Ok(windows)
+    }
+
+    fn dev(&mut self, hwnd: Hwnd) -> Res<&mut Dev> {
+        self.devs.get_mut(&hwnd).ok_or_else(|| {
+            No::Refused("This window has no developer tools. Open the page with {\"open\": address, \"devtools\": true}.".into())
+        })
+    }
+}
+
+/// Run JavaScript in the page of a window that is already open, and give back the value itself.
+fn js(desk: &mut Desk, app: &str, code: &str) -> Res<Value> {
+    let (key, _) = desk.known(app)?;
+    let windows = apps::windows_of(&key);
+    let Some(hwnd) = windows.first().map(|_| desk.choose(&windows, None).map(|w| w.hwnd)).transpose()? else {
+        return refuse(format!("{app} is not open."));
+    };
+    desk.on_screen(hwnd, |desk, screen| {
+        screen.wake();
+        screen.read()?;
+        screen.may_act()?;
+        desk.dev(hwnd)?.js(code)
+    })
+}
+
 // ---------------------------------------------------------------- steps
 
 /// Any problem except one the real mouse or keyboard could solve.
@@ -250,27 +308,194 @@ fn need<T>(found: Option<T>, why: &str) -> Res<T> {
     found.ok_or_else(|| No::NeedsHands(why.into()))
 }
 
-fn in_background(screen: &mut Screen, verb: &str, step: &Args) -> Res<()> {
-    let twice = verb == "double_click";
-    match verb {
-        "click" | "double_click" if held(step).is_empty() => {
-            let by_spot = step[verb].is_array(); // on something large, the exact spot matters
-            let is_box = |e: &Element| matches!(e.kind, "edit" | "spinner") || !by_spot && e.kind == "document";
-            let fits: Fits = &|e| is_box(e) || e.pressable() && (!by_spot || e.is_holder());
-            let e = need(screen.target(&step[verb], fits)?, "Nothing at that spot can be pressed in the background.")?;
-            if e.kind == "combo" && screen.on_page(&e) {
-                return Err(No::NeedsHands("Browsers open such a list only in the window in front.".into()));
-            }
-            if !is_box(&e) || twice {
-                uia::press(&e, twice)?; // a click on a box only says where to type
-            }
-            screen.leaving = e.kind == "link" && e.content.starts_with("http") && !e.content.contains('#');
-            screen.use_next(&e);
+type Spot = (f64, f64); // on screen
+
+const COVERED: &str = "Something else is open over the page. Use or close that first.";
+
+/// The part of the window that draws the web page at this place. None when it is not on a page, or when a menu or dialog is
+/// open over it.
+fn on_page(screen: &Screen, at: Spot) -> Option<Hwnd> {
+    screen.page().filter(|_| !screen.covered()).and_then(|_| win::page_at(screen.hwnd, at))
+}
+
+/// Where a step points on a web page: coordinates, or something by its name or number.
+fn page_spot(screen: &mut Screen, what: &Value) -> Res<(Spot, Option<Rc<Element>>)> {
+    if what.is_array() {
+        return Ok((screen.on_screen(point(what)?)?, None));
+    }
+    let e = need(screen.target(what, &|e| e.kind != "document")?, "There is nothing to point at.")?;
+    uia::into_view(&e);
+    win::pause(0.1)?;
+    Ok((screen.spot(&e)?, Some(e)))
+}
+
+/// Click, double-click or right-click on a web page without the mouse.
+fn click_page(screen: &mut Screen, verb: &str, step: &Args, why: &str) -> Res<()> {
+    screen.must_be_awake()?;
+    let hold = need(win::page_hold(held(step))?, "Only ctrl and shift can be held in the background.")?;
+    let (at, e) = page_spot(screen, &step[verb])?;
+    let why = if screen.covered() { COVERED } else { why };
+    let page = need(on_page(screen, at), why)?;
+    let button = if verb == "right_click" { Button::Right } else { Button::Left };
+    win::page_click(page, at, button, verb == "double_click", hold);
+    match e {
+        Some(e) => screen.use_next(&e),
+        None => screen.focus = None,
+    }
+    Ok(())
+}
+
+/// Open a drop-down list on a web page. Some only open in the window in front, but take the choice from the keyboard.
+fn open_list(screen: &mut Screen, e: &Rc<Element>) -> Res<()> {
+    screen.must_be_awake()?;
+    uia::into_view(e);
+    win::pause(0.1)?;
+    let at = screen.spot(e)?;
+    let page = need(on_page(screen, at), "Browsers open such a list only in the window in front.")?;
+    let before = screen.state();
+    win::page_click(page, at, Button::Left, false, 0);
+    for _ in 0..4 {
+        win::pause(0.2)?;
+        screen.read()?;
+        if screen.covered() || screen.state() != before {
+            return Ok(());
         }
+    }
+    screen.list = Some(e.clone());
+    Ok(())
+}
+
+/// Choose from a list that has the keys but does not show what is in it.
+fn choose(screen: &Screen, list: &Element, option: &str) -> Res<()> {
+    let same = |a: &str, b: &str| a.split_whitespace().map(str::to_lowercase).eq(b.split_whitespace().map(str::to_lowercase));
+    let page = need(screen.page(), "This is no web page.")?;
+    win::page_text(page, option);
+    let mut shown = String::new();
+    for _ in 0..8 {
+        win::pause(0.1)?;
+        shown = uia::chosen(list)?;
+        if same(&shown, option) {
+            return Ok(());
+        }
+    }
+    Err(No::NeedsHands(format!("The list has no \"{option}\" that I can find in the background, it shows \"{shown}\".")))
+}
+
+/// Close a menu of a browser. In the background it stays open after the choice, and then nothing else can be used.
+fn put_away(screen: &Screen, menu: Hwnd) -> Res<()> {
+    for _ in 0..3 {
+        if !win::exists(menu) || !win::visible(menu) {
+            break;
+        }
+        win::send_key(screen.page().unwrap_or(screen.hwnd), &[27]);
+        win::pause(0.15)?;
+    }
+    Ok(())
+}
+
+/// Press something. The entry of an open list or menu of a browser gets a click: the list would stay open otherwise, and the
+/// menu would answer only after 10 seconds.
+fn press(screen: &Screen, e: &Rc<Element>, twice: bool) -> Res<()> {
+    if matches!(e.kind, "item" | "menu") && !twice && (screen.menu_open() || screen.covered() && screen.page().is_some()) {
+        uia::into_view(e);
+        win::pause(0.1)?;
+        let (x, y) = screen.spot(e)?;
+        let holds = |&p: &Hwnd| {
+            let (left, top, right, bottom) = win::frame(p);
+            left as f64 <= x && x < right as f64 && top as f64 <= y && y < bottom as f64
+        };
+        if let Some(list) = win::popups(screen.hwnd).into_iter().find(holds) {
+            win::page_click(list, (x, y), Button::Left, false, 0);
+            if e.kind == "menu" && !e.can(Can::Expand) {
+                win::pause(0.1)?;
+                put_away(screen, list)?;
+            }
+            return Ok(());
+        }
+    }
+    uia::press(e, twice)
+}
+
+/// Set a drop-down list of a web page to one of its choices.
+fn pick(screen: &mut Screen, e: &Rc<Element>, option: &str) -> Res<()> {
+    if uia::chosen(e)? == option {
+        return Ok(());
+    }
+    open_list(screen, e)?;
+    if let Some(list) = screen.list.take() {
+        return choose(screen, &list, option);
+    }
+    let choice = need(screen.target(&option.into(), &|e| e.kind == "item")?, "The list has no such choice.")?;
+    press(screen, &choice, false)
+}
+
+fn click(screen: &mut Screen, verb: &str, step: &Args) -> Res<()> {
+    let twice = verb == "double_click";
+    if let (Some(list), Some(option)) = (screen.list.take(), step[verb].as_str()) {
+        if !screen.has(option) {
+            return choose(screen, &list, option);
+        }
+    }
+    if verb == "right_click" || !held(step).is_empty() {
+        let done = click_page(screen, verb, step, "Only web pages take this click in the background.");
+        let (Err(No::NeedsHands(_)), "right_click", "", false) = (&done, verb, held(step), step[verb].is_array()) else { return done };
+        let e = need(screen.target(&step[verb], &|e| e.pressable())?, "There is nothing to point at.")?;
+        return uia::context_menu(&e);
+    }
+    let by_spot = step[verb].is_array(); // on something large, the exact spot matters
+    let is_box = |e: &Element| matches!(e.kind, "edit" | "spinner") || !by_spot && e.kind == "document";
+    let fits: Fits = &|e| is_box(e) || e.pressable() && (!by_spot || e.is_holder());
+    let Some(e) = screen.target(&step[verb], fits)? else {
+        return click_page(screen, verb, step, "Nothing at that spot can be pressed in the background.");
+    };
+    if e.kind == "combo" && screen.on_page(&e) {
+        return open_list(screen, &e);
+    }
+    if !is_box(&e) || twice {
+        match press(screen, &e, twice) {
+            Err(No::NeedsHands(why)) => return click_page(screen, verb, step, &why),
+            pressed => pressed?, // a click on a box only says where to type
+        }
+    }
+    screen.leaving = e.kind == "link" && e.content.starts_with("http") && !e.content.contains('#');
+    screen.use_next(&e);
+    Ok(())
+}
+
+fn drag_page(screen: &mut Screen, step: &Args) -> Res<()> {
+    screen.must_be_awake()?;
+    let path = drag_path(screen, step)?;
+    let (x, y) = path[0];
+    let why = if screen.covered() { COVERED } else { "Dragging needs the real mouse here." };
+    let page = need(on_page(screen, path[0]).filter(|p| path.iter().all(|&at| win::page_at(screen.hwnd, at) == Some(*p))), why)?;
+    if !screen.slider_at(x, y) && !uia::canvas_at(screen.hwnd, x, y)? {
+        return Err(No::NeedsHands(why.into()));
+    }
+    win::page_drag(page, &path)
+}
+
+fn drag_path(screen: &Screen, step: &Args) -> Res<Vec<Spot>> {
+    let path = step["drag"].as_array().map_or(&[][..], |path| path);
+    if path.len() < 2 {
+        return refuse("A drag needs at least two points.");
+    }
+    path.iter().map(|at| screen.on_screen(point(at)?)).collect()
+}
+
+fn in_background(screen: &mut Screen, verb: &str, step: &Args) -> Res<()> {
+    if verb != "click" {
+        screen.list = None; // the keys go somewhere else now
+    }
+    match verb {
+        "click" | "double_click" | "right_click" => click(screen, verb, step)?,
+        "drag" => drag_page(screen, step)?,
         "type" => {
             let e = box_for(screen, step)?;
             screen.confirm(&e);
-            if let Some(warning) = uia::fill(&e, &text_of(&step["type"]), yes(step, "replace"))? {
+            let text = text_of(&step["type"]);
+            if e.kind == "combo" && screen.on_page(&e) && !uia::takes_text(&e) {
+                pick(screen, &e, &text)?;
+            } else if let Some(warning) = uia::fill(&e, &text, yes(step, "replace"))? {
                 screen.notes.push(format!("{warning} Try real true."));
             }
             screen.use_next(&e);
@@ -290,18 +515,31 @@ enum Quiet {
     Menu(usize),
     Press(Rc<Element>),
     Send(Hwnd),
+    Page(Hwnd),
 }
 
 /// Keys without the keyboard: through the menu entry or button that announces the shortcut, or as a message to a classic
 /// text box. All of them or none, so nothing happens twice.
 fn keys_by_message(screen: &mut Screen, step: &Args) -> Res<()> {
     let combos = win::combos(&text_of(&step["key"]))?;
+    screen.must_be_awake()?;
     let e = match step.get("in") {
         Some(what) => screen.target(what, &|e| e.takes_focus())?,
         None => screen.used(),
     };
     let text_box = e.as_ref().filter(|e| !e.password).and_then(|e| win::text_box_at(e.window, e.middle()));
+    // on a web page the keys go to the box used last, or to whatever has them there
+    let covered = screen.covered(); // then they go to the open list or menu
+    let on_box = e.as_ref().is_none_or(|e| e.is_box() && screen.on_page(e));
+    let esc = combos.iter().all(|keys| keys[..] == [27]); // does no harm wherever it goes
+    let page = match screen.menu_keys() {
+        Some(menu) => (!step.contains_key("in")).then_some(menu),
+        None => screen.page().filter(|_| if covered || esc { !step.contains_key("in") } else { on_box }),
+    };
     let way = |keys: &Vec<u16>| {
+        if let Some(page) = page.filter(|_| win::page_takes(keys)) {
+            return Some(Quiet::Page(page));
+        }
         if let Some(text_box) = text_box.filter(|_| win::takes_key(keys)) {
             return Some(Quiet::Send(text_box));
         }
@@ -314,6 +552,12 @@ fn keys_by_message(screen: &mut Screen, step: &Args) -> Res<()> {
     };
     let ways: Option<Vec<_>> = combos.iter().map(way).collect();
     let ways = need(ways, "These keys need the real keyboard.")?;
+    if let (Some(e), Some(Quiet::Page(page)), false) = (&e, ways.first(), covered || esc) {
+        uia::into_view(e);
+        win::pause(0.1)?;
+        win::page_click(*page, screen.spot(e)?, Button::Left, false, 0); // that box gets the keys
+        win::pause(0.05)?;
+    }
     for (n, (way, keys)) in ways.iter().zip(&combos).enumerate() {
         if n > 0 {
             win::let_react(screen.hwnd)?;
@@ -322,7 +566,7 @@ fn keys_by_message(screen: &mut Screen, step: &Args) -> Res<()> {
             Quiet::Menu(id) => win::choose_menu(screen.hwnd, *id),
             Quiet::Press(e) if n == 0 => uia::press(e, false)?,
             Quiet::Press(e) => uia::press(e, false).map_err(|why| No::Refused(why.text()))?,
-            Quiet::Send(text_box) => win::send_key(*text_box, keys),
+            Quiet::Send(to) | Quiet::Page(to) => win::send_key(*to, keys),
         }
     }
     if let Some(e) = e {
@@ -351,12 +595,7 @@ fn box_for(screen: &mut Screen, step: &Args) -> Res<Rc<Element>> {
 
 fn for_real(screen: &mut Screen, verb: &str, step: &Args, hands: &mut Hands) -> Res<()> {
     if verb == "drag" {
-        let path = step["drag"].as_array().map_or(&[][..], |path| path);
-        if path.len() < 2 {
-            return refuse("A drag needs at least two points.");
-        }
-        let path: Res<Vec<_>> = path.iter().map(|at| screen.on_screen(point(at)?)).collect();
-        return hands.drag(&path?);
+        return hands.drag(&drag_path(screen, step)?);
     }
     let by_mouse = matches!(verb, "click" | "double_click" | "right_click" | "hover");
     let what = if by_mouse { step.get(verb) } else { step.get("in") };
@@ -414,6 +653,11 @@ fn for_real(screen: &mut Screen, verb: &str, step: &Args, hands: &mut Hands) -> 
 
 /// What the X in the title bar does. The app may still ask something first.
 fn close(screen: &Screen) -> Res<()> {
+    if screen.menu_open() {
+        for menu in win::popups(screen.hwnd) {
+            put_away(screen, menu)?; // it would keep the window from closing
+        }
+    }
     let open = win::popups(screen.hwnd).len();
     win::close(screen.hwnd);
     for _ in 0..30 {
@@ -440,7 +684,7 @@ fn wait(screen: &mut Screen, what: &Value) -> Res<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------- the three tools
+// ---------------------------------------------------------------- the tools
 
 fn with_picture(screen: &mut Screen, mut text: Vec<String>, wanted: bool) -> Reply {
     if !wanted {
@@ -464,7 +708,7 @@ fn overview(desk: &Desk) -> String {
         let limit = apps::limit(key, &found[0].class);
         if desk.name(key).is_none() && limit != Limit::Never {
             let more = if limit == Limit::Full { String::new() } else { format!(" ({})", limit.text()) };
-            open_now.push(apps::name_of(key, Some(found[0].hwnd)) + &more);
+            open_now.push(apps::name_of(key, Some(found[0].hwnd)) + more.as_str());
         }
     }
     for (key, name) in &desk.approved {
@@ -571,7 +815,13 @@ fn look(desk: &mut Desk, args: Args) -> Res<Reply> {
     let find = args.get("find").map(text_of).unwrap_or_default();
     let picture = args.get("picture").and_then(Value::as_bool);
     let region = args.get("region").cloned().map(unpack).filter(|r| !r.is_null());
-    desk.on_screen(target.hwnd, |_, screen| {
+    let tools = args.get("devtools").filter(|w| !w.is_null());
+    desk.on_screen(target.hwnd, |desk, screen| {
+        if let Some(what) = tools {
+            screen.wake();
+            screen.read()?; // refuses pages that are closed to Claude
+            return Ok(lines(&[desk.dev(target.hwnd)?.show(what)?]));
+        }
         let mut text = vec![target.title.clone()];
         if win::unminimise(target.hwnd) {
             text.push("It was minimised, so I put it behind the user's windows.".into());
@@ -600,6 +850,22 @@ fn look(desk: &mut Desk, args: Args) -> Res<Reply> {
     })
 }
 
+/// Read something off an app's window that is already open.
+fn peek<T>(desk: &mut Desk, app: &str, work: impl FnOnce(&mut Screen) -> Res<T>) -> Res<T> {
+    let (key, name) = desk.known(app)?;
+    let windows = apps::windows_of(&key);
+    if windows.is_empty() {
+        return refuse(format!("{name} is not open. act opens it."));
+    }
+    let hwnd = desk.choose(&windows, None)?.hwnd;
+    desk.on_screen(hwnd, |_, screen| {
+        win::unminimise(hwnd);
+        screen.wake();
+        screen.read()?;
+        work(screen)
+    })
+}
+
 fn act(desk: &mut Desk, mut args: Args) -> Res<Reply> {
     let app = args.shift_remove("app").as_ref().map(text_of).unwrap_or_default();
     let window = args.shift_remove("window");
@@ -622,7 +888,11 @@ fn act(desk: &mut Desk, mut args: Args) -> Res<Reply> {
             verb_of(step, apps::limit(&key, ""), &name)?; // a mistake should show before anything opens
         }
         let page = page.as_deref().map(web::address).transpose()?;
-        windows = desk.open_app(&key, &name, page.as_deref(), polite)?;
+        if let Some(page) = page.as_deref().filter(|_| yes(&steps[0], "devtools")) {
+            windows = desk.open_with_tools(&key, &name, page, polite)?;
+        } else {
+            windows = desk.open_app(&key, &name, page.as_deref(), "", polite)?;
+        }
         if page.is_some() {
             steps.remove(0);
         }
@@ -631,7 +901,7 @@ fn act(desk: &mut Desk, mut args: Args) -> Res<Reply> {
     let limit = apps::limit(&key, &target.class);
     let verbs = steps.iter().map(|step| verb_of(step, limit, &name)).collect::<Res<Vec<_>>>()?;
     let had = win::front();
-    desk.on_screen(target.hwnd, |_, screen| {
+    desk.on_screen(target.hwnd, |desk, screen| {
         win::unminimise(target.hwnd);
         if page.is_some() {
             screen.own = true;
@@ -652,12 +922,13 @@ fn act(desk: &mut Desk, mut args: Args) -> Res<Reply> {
             let title = win::title(target.hwnd); // a page has another one once it is there
             let mut text = vec![format!("{}{title}", if opened { "Opened " } else { "" })];
             text.extend(screen.everything());
+            text.extend(desk.devs.get_mut(&target.hwnd).and_then(Dev::trouble));
             let wanted = picture.unwrap_or_else(|| screen.too_little());
             return Ok(with_picture(screen, text, wanted));
         }
         screen.notes.clear();
-        screen.patience = if opened { 3.0 } else { 0.0 };
-        let (start, mut shot) = (screen.state(), screen.shoot());
+        screen.patience = if opened || desk.script { 3.0 } else { 0.0 };
+        let (start, mut shot, menu) = (screen.state(), screen.shoot(), screen.menu_open());
         let mut hands: Option<Hands> = None; // gives mouse, keyboard and focus back when dropped
         let mut stopped = None;
         for (n, (verb, step)) in verbs.iter().zip(&steps).enumerate() {
@@ -676,6 +947,11 @@ fn act(desk: &mut Desk, mut args: Args) -> Res<Reply> {
                     "close" => return close(screen),
                     _ => screen.may_act()?,
                 }
+                if *verb == "js" {
+                    let got = desk.dev(target.hwnd)?.js(&text_of(&step["js"]))?;
+                    screen.notes.push(dev::cut(&format!("js: {}", text_of(&got)), 4000));
+                    return Ok(());
+                }
                 let mut needs = String::new();
                 if hands.is_none() && real != Some(true) {
                     match in_background(screen, verb, step) {
@@ -692,7 +968,7 @@ fn act(desk: &mut Desk, mut args: Args) -> Res<Reply> {
                     let mine = Rc::new(move |hwnd| apps::owns(&app, hwnd));
                     let behind = screen.shoot();
                     let lent = Hands::borrow(target.hwnd, mine, polite);
-                    hands = Some(lent.map_err(|why| No::Refused(needs + &why.text()))?);
+                    hands = Some(lent.map_err(|why| No::Refused(needs + why.text().as_str()))?);
                     win::pause(0.1)?;
                     screen::ignore_change(&mut shot, &behind, &screen.shoot()); // a title bar changes colour in front
                     if apps::browser(&key) {
@@ -713,10 +989,16 @@ fn act(desk: &mut Desk, mut args: Args) -> Res<Reply> {
             None => "Done.".into(),
         }];
         text.append(&mut screen.notes);
+        if screen.list.is_some() {
+            text.push("This list does not show its choices in the background. Click the one you want by its name.".into());
+        }
         if hands.is_none() && stopped.as_ref().is_some_and(|s| s.0 == 0) {
             return Ok(lines(&text)); // nothing happened, so there is nothing to wait for or report
         }
-        let after = screen.settle(&start, &shot).unwrap_or(None); // the window may be closing
+        // A script goes on right after filling a box, and looks for what it needs next for as long as that takes.
+        let patient = !desk.script || verbs.iter().any(|&verb| verb != "type");
+        // a window that is gone answers only after a long wait
+        let after = if win::exists(target.hwnd) { screen.settle(&start, &shot, patient).unwrap_or(None) } else { None };
         let (now, mut shown) = (apps::windows_of(&key), None);
         if screen.private {
             text.push("This led to one of the browser's own pages or an extension, which are never available.".into());
@@ -732,7 +1014,9 @@ fn act(desk: &mut Desk, mut args: Args) -> Res<Reply> {
             }
             if let Some((what, _)) = &shown {
                 text.push(what.clone());
-            } else if quiet && stopped.is_none() {
+            } else if quiet && menu && !screen.menu_open() {
+                text.push("The menu closed.".into());
+            } else if quiet && stopped.is_none() && !verbs.contains(&"js") {
                 let hint = if hands.is_some() { "" } else { " If it should have, try real true." };
                 text.push(format!("Nothing changed on screen.{hint}"));
             }
@@ -743,6 +1027,7 @@ fn act(desk: &mut Desk, mut args: Args) -> Res<Reply> {
         if !fresh.is_empty() {
             text.push(format!("New window. {}", others(&fresh)));
         }
+        text.extend(desk.devs.get_mut(&target.hwnd).and_then(Dev::trouble));
         if hands.is_none() && took_focus(&key, had) {
             win::hand_front(had);
         }
@@ -773,6 +1058,7 @@ fn call(desk: &mut Desk, name: &str, args: Args) -> Option<Value> {
         "request_access" => request_access,
         "look" => look,
         "act" => act,
+        "run" => |desk: &mut Desk, args| code::run(desk, args).map(|text| lines(&[text])),
         _ => return None,
     };
     let asked = desk.record.is_some().then(|| recorded(&args));
