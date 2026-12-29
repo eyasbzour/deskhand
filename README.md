@@ -45,7 +45,7 @@ run  app: Google Chrome
 
 With a 20-row list, entering the rows into a web form this way added 4,221 tokens to the conversation on average. Without scripts it was 9,821. Single runs vary a lot: 2,039 to 6,222 tokens with scripts and 3,941 to 15,645 without. The average price was $0.0025 instead of $0.0049. Scripts took longer, 75 seconds on average instead of 52. Describing the script tool to Claude costs 533 tokens once per conversation.
 
-This was measured with Haiku 5.5 on 29 December 2026, with 6 runs using scripts and 5 without. Every row was right in all of them. A sixth run without scripts is left out, because a full-screen app slowed it down and it hit the time limit after 7 rows.
+This was measured with Haiku 5.5 on 29 December 2026, with 6 runs using scripts and 5 without. Every row was right in all of them. A sixth run without scripts is left out, because its browser window was slow from the start and it hit the time limit after 7 rows.
 
 A script can only do what Claude could also do step by step, in the apps you approved, and it stops at the first error. It cannot start programs, use the network by itself or write files. The only files it reads are CSV files. It reads them directly, so rules that keep Claude Code from reading a file do not apply to a CSV file there.
 
@@ -120,7 +120,7 @@ Before it opens an app or borrows the mouse or keyboard, deskhand waits until yo
 - Hovering and most keyboard shortcuts need the real mouse or keyboard. So does dragging, except on a drawing area or slider of a web page, and a right-click in some desktop apps. deskhand waits until you pause, borrows them for a moment and gives them back.
 - While it works in a browser window it opened itself, one pixel of that window lies on top of your screen. Browsers stop updating a page that is completely covered.
 - While you are in a full-screen app or the PC is locked, web pages that are covered do not react, and deskhand says so. Desktop apps that are already open do work while the PC is locked. deskhand cannot unlock it.
-- Web pages that are not covered do react while you are in a full-screen app, but in one test each row of a form took 20 seconds instead of 2.
+- Now and then a browser window is slow from the moment it opens. In one of 12 test runs each row of a form took 20 seconds instead of 2. The cause is not known yet. Closing the window and opening the page again gives you a new one.
 - The steps that borrow your mouse or keyboard were last tested in version 0.2.0. The tests that run in the background all pass in 0.4.0.
 - Only Chrome was tested for web pages. In Word, opening, reading and clicking work, but typing is untested. Electron apps, screen scaling other than 100% and apps running as administrator are untested.
 
